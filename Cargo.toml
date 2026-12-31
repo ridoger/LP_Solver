@@ -1,0 +1,10 @@
+[package]
+name = "lp_solver"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Sparse revised dual simplex for standard-form linear programs"
+exclude = ["/build"]
+
+[dependencies]
+xingo-sparse = { version = "0.7.3", default-features = false }

@@ -5,5 +5,8 @@ AGENTS.md
 # cpp
 build
 
+# Rust
+/target/
+
 # test_set
 /.test/netlib.zip

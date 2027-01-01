@@ -20,7 +20,7 @@ pub(super) struct Mapping {
     rows: Vec<usize>,
     cols: Vec<usize>,
     row_scale: Vec<f64>,
-    col_scale: Vec<f64>,
+    pub(super) col_scale: Vec<f64>,
     bounds: Vec<Bound>,
 }
 

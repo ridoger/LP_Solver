@@ -76,6 +76,83 @@ fn recession_direction_requires_feasible_point() {
     );
 }
 
+// At x = 1 the unscaled reduced cost of z is -2e-6 * delta.
+// A bound row with coefficient 1 becomes a box, otherwise it stays in B.
+fn scaled_edge(delta: f64, bound: Option<f64>) -> LpModel {
+    let mut entries = vec![
+        (0, 0, 5_000_000.),
+        (0, 1, -5_500_000.),
+        (0, 2, -5_000_000. - delta),
+        (0, 3, 1.),
+    ];
+    let mut b = vec![5_000_000.];
+    let mut c = vec![-10., 11., 10., 0.];
+    if let Some(a) = bound {
+        entries.extend([(1, 2, a), (1, 4, 1.)]);
+        b.push(a);
+        c.push(0.);
+    }
+    let a = CscMatrix::from_triplets(b.len(), c.len(), entries).unwrap();
+    LpModel::new(a, b, c).unwrap()
+}
+
+#[test]
+fn scaled_cleanup_honors_blocking_rows_and_bounds() {
+    for bound in [1., 5_000_000.] {
+        let lp = scaled_edge(1., Some(bound));
+        for start in [super::Start::Dual, super::Start::Feasibility] {
+            let sol = crate::checked_solve(&lp, &Options::default(), &mut 0, start).unwrap();
+            assert!((sol.primal[2] - 1.).abs() < 1e-12, "{sol:?}");
+            assert!((sol.objective + 10.000002).abs() < 1e-12, "{sol:?}");
+        }
+    }
+}
+
+#[test]
+fn scaled_cleanup_distinguishes_weak_descent_from_flat_edges() {
+    for start in [super::Start::Dual, super::Start::Feasibility] {
+        for delta in [-0.001, 0., 0.001] {
+            let lp = scaled_edge(delta, None);
+            let result = crate::checked_solve(&lp, &Options::default(), &mut 0, start);
+            if delta > 0. {
+                // Even below the user tolerance a certified ray is decisive.
+                assert_eq!(result.unwrap_err(), Status::Unbounded);
+            } else {
+                assert_eq!(result.unwrap().objective, -10.);
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_cleanup_ignores_roundoff_on_an_exact_tie() {
+    // The costs of x and z cancel along (1, 1, 0), but computing c/a*a
+    // rounds up by one ulp, more than the unscaled dual tolerance.
+    let (a, c) = (5_000_004., 1_000_000_004.);
+    let matrix = CscMatrix::from_triplets(1, 3, [(0, 0, a), (0, 1, -a), (0, 2, 1.)]).unwrap();
+    let lp = LpModel::new(matrix, vec![a], vec![-c, c, 0.]).unwrap();
+    let sol = crate::solve(&lp).unwrap();
+    assert_eq!(sol.status, Status::Optimal);
+    assert_eq!(sol.objective, -c);
+}
+
+#[test]
+fn scaled_cleanup_respects_the_remaining_pivot_budget() {
+    // The last available pivot puts x into the basis. The subsequent
+    // violation at z must not be mistaken for optimality.
+    let opts = Options {
+        max_iterations: 8,
+        ..Default::default()
+    };
+    for bound in [None, Some(1.)] {
+        let lp = scaled_edge(1., bound);
+        let mut iterations = 7;
+        let result = crate::checked_solve(&lp, &opts, &mut iterations, super::Start::Feasibility);
+        assert_eq!(result.unwrap_err(), Status::IterationLimit);
+        assert_eq!(iterations, opts.max_iterations);
+    }
+}
+
 #[test]
 fn large_solution_and_tiny_coefficients() {
     run(&[&[2., 1.]], &[2e10], &[-1., 0.], Status::Optimal, -1e10);

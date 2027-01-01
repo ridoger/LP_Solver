@@ -115,24 +115,45 @@ impl Engine<'_> {
 
     /// CHUZC: Harris' relaxed step followed by the strongest eligible pivot.
     pub(super) fn choose_column(&self, side: Position, pivot_tol: f64) -> Option<usize> {
-        let candidates = self.alpha.indices.iter().filter_map(|&j| {
+        let row = self.alpha.indices.iter().map(|&j| {
             let sign = self.position[j].direction();
             let pivot = -side.direction() * sign * self.alpha.values[j];
-            (pivot > pivot_tol).then(|| (j, pivot, (sign * self.reduced[j]).max(0.0)))
+            (j, pivot, sign * self.reduced[j])
+        });
+        // After a signed step t, each directional cost is cost - t * pivot
+        // and the leaving column's cost is t. Even weak pivots limit t.
+        // A negative ratio also needs room in the opposite direction.
+        let eps = self.opts.dual_tolerance;
+        let mut lower = -eps;
+        let mut upper = f64::INFINITY;
+        for (_, pivot, cost) in row.clone() {
+            if !pivot.is_finite() || !cost.is_finite() {
+                return None;
+            }
+            if pivot > 0.0 {
+                upper = upper.min((cost + eps) / pivot);
+            } else if pivot < 0.0 {
+                lower = lower.max((cost + eps) / pivot);
+            }
+        }
+        // Apply the stability threshold only here. If it excludes every
+        // safe choice, run() can refactor and retry with a zero threshold.
+        let candidates = row.filter_map(|(j, pivot, cost)| {
+            if pivot <= pivot_tol {
+                return None;
+            }
+            let step = cost / pivot;
+            (step.is_finite() && lower <= step && step <= upper).then_some((j, pivot, step))
         });
         if self.cycle.bland {
             return candidates
-                .min_by(|&(j, a, x), &(k, b, y)| (x / a).total_cmp(&(y / b)).then(j.cmp(&k)))
+                .min_by(|&(j, _, x), &(k, _, y)| x.total_cmp(&y).then(j.cmp(&k)))
                 .map(|(j, _, _)| j);
-        }
-        let mut limit = f64::INFINITY;
-        for (_, pivot, cost) in candidates.clone() {
-            limit = limit.min((cost + self.opts.dual_tolerance) / pivot);
         }
         let mut best = None;
         let mut largest = 0.0;
-        for (j, pivot, cost) in candidates {
-            if pivot > largest && cost / pivot <= limit {
+        for (j, pivot, _) in candidates {
+            if pivot > largest {
                 largest = pivot;
                 best = Some(j);
             }
@@ -203,4 +224,44 @@ impl Engine<'_> {
         }
         entering
     }
+
+    /// Recheck a freshly factored optimal basis. Column scaling multiplies
+    /// the reduced cost by s_j, so a working tolerance can hide descent.
+    pub(super) fn original_entering(&mut self) -> Result<Option<usize>, Status> {
+        let Some((scales, tolerance)) = self.original_prices else {
+            return Ok(None);
+        };
+        // Only mapped columns have scales. Appended logicals are fixed at zero.
+        for (j, &scale) in scales.iter().enumerate() {
+            let sign = self.position[j].direction();
+            if scale >= 1.0 || self.lp.upper[j] == 0.0 || sign * self.reduced[j] >= 0.0 {
+                continue;
+            }
+            // Do not magnify roundoff in cancellation-prone column products.
+            let terms = self.lp.a.column(j).map(|(i, a)| (a, self.dual[i]));
+            let (delta, error) = super::certificates::residual(self.cost[j], terms);
+            if !delta.is_finite() || !error.is_finite() {
+                return Err(Status::NumericalError);
+            }
+            let violation = sign * delta;
+            if violation <= error {
+                continue;
+            }
+            if violation > tolerance * scale {
+                return Ok(Some(j));
+            }
+            // Within both tolerances, take no step. An independently
+            // verified improving ray still rules out a finite optimum.
+            if !self.lp.upper[j].is_finite() {
+                self.transform(j);
+                if self.blocking_row(j, self.pivot_tol).is_none() && self.improving_ray(Some(j)) {
+                    return Err(Status::Unbounded);
+                }
+            }
+        }
+        Ok(None)
+    }
 }
+
+#[cfg(test)]
+mod harris;

@@ -118,6 +118,87 @@ fn roundoff_is_allowed_only_within_substitution_tolerance() {
 }
 
 #[test]
+fn proportional_singletons_reject_even_a_one_ulp_conflict() {
+    let large = 2.0_f64.powi(500);
+    for (left, right) in [
+        (1.0, 2.0),
+        (-2.0, 1.0),
+        (11.0 * large, 15.0 * large), // 15/11 is itself inexact.
+        (1.0 / large, -2.0 / large),
+    ] {
+        let second = 1e9 * right;
+        let model = |rhs| {
+            lp(
+                &[1e9 * left, rhs],
+                &[1.0],
+                &[(0, 0, 3.0 * left), (1, 0, 3.0 * right)],
+            )
+        };
+        let mut original = model(second);
+        original.offset = 13.0;
+        let reduced = presolve(&original, 1e-8).unwrap();
+        assert_eq!((reduced.model.m(), reduced.model.n()), (0, 0));
+        let (x, y) = reduced.postsolve(&original, &[], &[]);
+        assert_eq!(x, [1e9 / 3.0]);
+        assert_eq!(y, [1.0 / (3.0 * left), 0.0]);
+        assert_eq!(reduced.model.offset, 13.0 + x[0]);
+        // For very small rows the configured relative tolerance covers one ULP.
+        let tol = if second.abs() < 1.0 { 0.0 } else { 1e-8 };
+        for rhs in [second.next_down(), second.next_up()] {
+            assert_eq!(presolve(&model(rhs), tol).unwrap_err(), Status::Infeasible);
+        }
+    }
+}
+
+#[test]
+fn tight_and_nearly_tight_inequalities_keep_the_correct_slack() {
+    // With either direction of the inequality, a tight row needs exactly zero
+    // slack. A one-ULP shift in the RHS either creates slack or violates it.
+    let rhs = 2e9_f64;
+    let step = rhs.next_up() - rhs;
+    for sign in [1.0, -1.0] {
+        let model = |b| {
+            lp(
+                &[1e9, b],
+                &[0.0, 1.0],
+                &[(0, 0, 3.0), (1, 0, 6.0), (1, 1, sign)],
+            )
+        };
+        for slack in [0.0, step] {
+            let original = model(rhs + sign * slack);
+            let reduced = presolve(&original, 1e-8).unwrap();
+            let (x, _) = reduced.postsolve(&original, &[], &[]);
+            assert_eq!(x, [1e9 / 3.0, slack]);
+        }
+        assert_eq!(
+            presolve(&model(rhs - sign * step), 1e-8).unwrap_err(),
+            Status::Infeasible
+        );
+    }
+}
+
+#[test]
+fn later_singletons_propagate_previous_substitution_remainders() {
+    // x = 1, x + 3y = 1e20, 3y + z = 1e20. The 1 lost when forming
+    // 1e20 - x must survive division by 3 and substitution into the last row.
+    let original = lp(
+        &[1.0, 1e20, 1e20],
+        &[0.0, 0.0, 1.0],
+        &[
+            (0, 0, 1.0),
+            (1, 0, 1.0),
+            (1, 1, 3.0),
+            (2, 1, 3.0),
+            (2, 2, 1.0),
+        ],
+    );
+    let reduced = presolve(&original, 1e-8).unwrap();
+    let (x, _) = reduced.postsolve(&original, &[], &[]);
+    assert_eq!(x, [1.0, 1e20 / 3.0, 1.0]);
+    assert_eq!(reduced.model.offset, 1.0);
+}
+
+#[test]
 fn invalid_data_and_unrepresentable_substitutions_are_numerical_errors() {
     let mut model = lp(&[1.0], &[1.0], &[(0, 0, 1.0)]);
     for tol in [-1.0, f64::NAN, f64::INFINITY] {

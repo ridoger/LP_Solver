@@ -1,11 +1,42 @@
 //! Sparse standard-form reductions and reverse reconstruction of primal and dual solutions.
 
-use crate::data::{CscMatrix, LpModel};
+use crate::data::{CscMatrix, LpModel, Sum};
 use crate::Status;
 use std::collections::VecDeque;
 
 #[cfg(test)]
 mod tests;
+
+/// Keep small terms lost before a later cancellation, including the rounding
+/// error of each product. Only actual substitutions contribute to the scale.
+#[derive(Clone, Copy)]
+struct Rhs {
+    sum: Sum,
+    scale: f64,
+}
+
+impl Rhs {
+    fn new(value: f64) -> Self {
+        let mut sum = Sum::default();
+        sum.add(value);
+        Self {
+            sum,
+            scale: value.abs(),
+        }
+    }
+
+    fn subtract_product(&mut self, a: f64, value: f64) {
+        let product = a * value;
+        if product.is_finite() {
+            self.sum.add(-product);
+            self.sum.add((-a).mul_add(value, product));
+        } else {
+            // A fused subtraction can still be finite when the product alone overflows.
+            *self = Self::new((-a).mul_add(value, self.sum.total()));
+        }
+        self.scale = self.scale.max(product.abs());
+    }
+}
 
 /// All indices on the undo stack refer to the original, immutable model.
 #[derive(Debug)]
@@ -105,11 +136,7 @@ pub fn presolve(model: &LpModel, tol: f64) -> Result<Presolved, Status> {
     }
     let (m, n) = (model.m(), model.n());
     let at = model.a.transpose();
-    let mut b = model.b.clone();
-    // Only the RHS and actual substitutions contribute to cancellation.
-    // Scaling by a large coefficient of a zero variable can otherwise hide
-    // a genuine contradiction in a row with a tiny remaining coefficient.
-    let mut rhs_scale: Vec<_> = b.iter().map(|v| v.abs()).collect();
+    let mut rhs: Vec<_> = model.b.iter().copied().map(Rhs::new).collect();
     let mut offset = model.offset;
     let mut live_row = vec![true; m];
     let mut live_col = vec![true; n];
@@ -123,9 +150,10 @@ pub fn presolve(model: &LpModel, tol: f64) -> Result<Presolved, Status> {
     while let Some(i) = queue.pop_front() {
         queued[i] = false;
         let [neg, pos] = counts[i];
-        let row_tol = tol * rhs_scale[i].min(1.0);
+        let b = rhs[i].sum.total();
+        let row_tol = tol * rhs[i].scale.min(1.0);
         if neg + pos == 0 {
-            if b[i].abs() > row_tol {
+            if b.abs() > row_tol {
                 return Err(Status::Infeasible);
             }
             live_row[i] = false;
@@ -135,13 +163,13 @@ pub fn presolve(model: &LpModel, tol: f64) -> Result<Presolved, Status> {
         if neg > 0 && pos > 0 {
             continue;
         }
-        let wrong_sign = (pos > 0 && b[i] < 0.0) || (neg > 0 && b[i] > 0.0);
-        if wrong_sign && b[i].abs() > row_tol {
+        let wrong_sign = (pos > 0 && b < 0.0) || (neg > 0 && b > 0.0);
+        if wrong_sign && b.abs() > row_tol {
             return Err(Status::Infeasible);
         }
         // A tiny, sign-compatible RHS can correspond to a large variable.
         // Only force when the RHS is zero or rounded to the infeasible side.
-        if neg + pos > 1 && b[i] != 0.0 && !wrong_sign {
+        if neg + pos > 1 && b != 0.0 && !wrong_sign {
             continue;
         }
 
@@ -152,10 +180,10 @@ pub fn presolve(model: &LpModel, tol: f64) -> Result<Presolved, Status> {
                 terms.push((j, a));
             }
         }
-        let value = if terms.len() == 1 {
+        let (value, remainder) = if terms.len() == 1 {
             let (j, a) = terms[0];
-            let v = (b[i] / a).max(0.0);
-            if v == 0.0 && b[i] != 0.0 && !wrong_sign {
+            let v = (b / a).max(0.0);
+            if v == 0.0 && b != 0.0 && !wrong_sign {
                 return Err(Status::NumericalError); // Positive value underflows f64.
             }
             offset = model.c[j].mul_add(v, offset);
@@ -168,20 +196,37 @@ pub fn presolve(model: &LpModel, tol: f64) -> Result<Presolved, Status> {
                 pivot: a,
                 value: v,
             });
-            v
+            // The exact quotient is v + (b - a*v)/a. Retain the remainder
+            // in row units so proportional rows cancel even at large scales.
+            let mut residual = rhs[i];
+            residual.subtract_product(a, v);
+            (v, if v == 0.0 { 0.0 } else { residual.sum.total() })
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        for &(j, _) in &terms {
+        for &(j, pivot) in &terms {
             live_col[j] = false;
+            let quotient_error = remainder / pivot;
             for (k, a) in model.a.column(j) {
                 if !live_row[k] {
                     continue;
                 }
                 counts[k][usize::from(a > 0.0)] -= 1;
-                rhs_scale[k] = rhs_scale[k].max((a * value).abs());
-                b[k] = (-a).mul_add(value, b[k]);
-                if !b[k].is_finite() {
+                rhs[k].subtract_product(a, value);
+                if remainder != 0.0 {
+                    let ratio = a / pivot;
+                    let correction = if ratio.is_normal() {
+                        // Compensate the row ratio too. Even this second rounding
+                        // can leave a large absolute residual on proportional rows.
+                        let ratio_error = (-pivot).mul_add(ratio, a);
+                        ratio.mul_add(remainder, ratio_error * quotient_error)
+                    } else {
+                        // Form the quotient first if the row ratio over/underflows.
+                        quotient_error * a
+                    };
+                    rhs[k].sum.add(-correction);
+                }
+                if !rhs[k].sum.total().is_finite() {
                     return Err(Status::NumericalError);
                 }
                 if !queued[k] {
@@ -231,7 +276,7 @@ pub fn presolve(model: &LpModel, tol: f64) -> Result<Presolved, Status> {
     }
     let model = LpModel {
         a,
-        b: rows.iter().map(|&i| b[i]).collect(),
+        b: rows.iter().map(|&i| rhs[i].sum.total()).collect(),
         c: cols.iter().map(|&j| model.c[j]).collect(),
         offset,
     };

@@ -78,6 +78,26 @@ fn solution_file_is_separate_and_never_overwritten() {
 }
 
 #[test]
+fn proportional_rows_have_a_feasible_optimum() {
+    let output = run(&["tests/fixtures/duplicate.mps"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert!(summary.contains("status = Optimal"));
+    assert!((field(&summary, "objective") - 1e9 / 3.0).abs() < 1e-6);
+    assert!(field(&summary, "max_violation") < 1e-6);
+}
+
+#[test]
+fn unbounded_problem_never_exports_a_solution() {
+    let output = run(&["tests/fixtures/unbounded.mps", "--solution", "-"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let summary = String::from_utf8(output.stderr).unwrap();
+    assert!(summary.contains("status = Unbounded"));
+    assert!(!summary.contains("objective ="));
+}
+
+#[test]
 fn iteration_limit_never_exports_a_solution() {
     let output = run(&[
         ".test/afiro.mps",

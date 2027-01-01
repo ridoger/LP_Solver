@@ -6,7 +6,7 @@ use crate::data::Sum;
 
 /// Track each dot product's own scale. An absolute floor could erase a
 /// coefficient of any size when it is the only obstruction in a row.
-fn residual(rhs: f64, terms: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
+pub(super) fn residual(rhs: f64, terms: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
     let mut sum = Sum::default();
     sum.add(-rhs);
     let mut scale = rhs.abs();

@@ -25,6 +25,9 @@ pub(crate) fn solve(
     start: Start,
 ) -> Result<Vectors, Status> {
     let (lp, map, mut basis) = Mapping::prepare(model, opts.scaling)?;
+    let original_prices = opts
+        .scaling
+        .then_some((map.col_scale.as_slice(), opts.dual_tolerance));
     let working_options = Options {
         primal_tolerance: working_tolerance(opts.primal_tolerance, &lp.b),
         dual_tolerance: working_tolerance(opts.dual_tolerance, &lp.c),
@@ -112,6 +115,9 @@ pub(crate) fn solve(
         eprintln!("Phase II: revised dual simplex");
     }
     let mut solver = Engine::new(&lp, opts, iterations, basis, costs)?;
+    // Phase II only. A feasibility restart uses the same column scales
+    // when the true objective replaces its zero costs.
+    solver.original_prices = original_prices;
     solver.run()?;
     if start == Start::Feasibility {
         if opts.verbose {
@@ -138,7 +144,8 @@ pub(crate) fn solve(
     for (i, &j) in solver.basis.iter().enumerate() {
         x[j] = solver.x[i].clamp(0.0, lp.upper[j]);
     }
-    Ok(map.restore(model, &x, &solver.dual))
+    let dual = solver.dual;
+    Ok(map.restore(model, &x, &dual))
 }
 
 /// An absolute tolerance must not consume an entire RHS or objective.
@@ -173,6 +180,7 @@ impl Position {
 struct Engine<'a> {
     lp: &'a Problem,
     cost: &'a [f64],
+    original_prices: Option<(&'a [f64], f64)>,
     opts: &'a Options,
     iterations: &'a mut usize,
     factor: LpFactor,
@@ -211,6 +219,7 @@ impl<'a> Engine<'a> {
         let mut state = Self {
             lp,
             cost,
+            original_prices: None,
             opts,
             iterations,
             factor,
@@ -517,15 +526,17 @@ impl<'a> Engine<'a> {
             if self.factor.needs_refactor() {
                 self.refactor(false)?;
             }
-            let Some(q) = self.primal_entering(&pricing) else {
-                if self.updates > 0 {
+            let q = match self.primal_entering(&pricing) {
+                Some(q) => q,
+                None if self.updates > 0 => {
                     self.refactor(false)?;
                     continue;
                 }
-                if self.choose_row().is_some() {
-                    return Err(Status::NumericalError);
-                }
-                return Ok(());
+                None if self.choose_row().is_some() => return Err(Status::NumericalError),
+                None => match self.original_entering()? {
+                    Some(q) => q,
+                    None => return Ok(()),
+                },
             };
             if *self.iterations >= self.opts.max_iterations {
                 return Err(Status::IterationLimit);

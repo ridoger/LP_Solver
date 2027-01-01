@@ -18,10 +18,32 @@ pub(crate) enum Start {
     Feasibility,
 }
 
+/// One pivot budget and one set of sparse buffers per solve. Their backing
+/// storage is allocated on the first nonempty working LP, after presolve.
+pub(crate) struct Workspace {
+    pub(crate) iterations: usize,
+    rho: IndexedVector,
+    alpha: IndexedVector,
+    d: IndexedVector,
+    cross: IndexedVector,
+}
+
+impl Workspace {
+    pub(crate) fn new() -> Self {
+        Self {
+            iterations: 0,
+            rho: IndexedVector::new(0),
+            alpha: IndexedVector::new(0),
+            d: IndexedVector::new(0),
+            cross: IndexedVector::new(0),
+        }
+    }
+}
+
 pub(crate) fn solve(
     model: &LpModel,
     opts: &Options,
-    iterations: &mut usize,
+    work: &mut Workspace,
     start: Start,
 ) -> Result<Vectors, Status> {
     let (lp, map, mut basis) = Mapping::prepare(model, opts.scaling)?;
@@ -65,7 +87,7 @@ pub(crate) fn solve(
         let slack = lp.a.ncols;
         let row = lp.a.nrows;
         basis.push(slack);
-        let mut solver = Engine::new(&phase, opts, iterations, basis, &phase.c)?;
+        let mut solver = Engine::new(&phase, opts, work, basis, &phase.c)?;
         if opts.verbose {
             eprintln!(
                 "Phase I: Big-M forcing pivot, M = {}, column {q}",
@@ -114,7 +136,7 @@ pub(crate) fn solve(
     if opts.verbose {
         eprintln!("Phase II: revised dual simplex");
     }
-    let mut solver = Engine::new(&lp, opts, iterations, basis, costs)?;
+    let mut solver = Engine::new(&lp, opts, work, basis, costs)?;
     // Phase II only. A feasibility restart uses the same column scales
     // when the true objective replaces its zero costs.
     solver.original_prices = original_prices;
@@ -195,17 +217,17 @@ struct Engine<'a> {
     dual: Vec<f64>,
     reduced: Vec<f64>,
     weight: Vec<f64>,
-    rho: IndexedVector,
-    alpha: IndexedVector,
-    d: IndexedVector,
-    cross: IndexedVector,
+    rho: &'a mut IndexedVector,
+    alpha: &'a mut IndexedVector,
+    d: &'a mut IndexedVector,
+    cross: &'a mut IndexedVector,
 }
 
 impl<'a> Engine<'a> {
     fn new(
         lp: &'a Problem,
         opts: &'a Options,
-        iterations: &'a mut usize,
+        work: &'a mut Workspace,
         basis: Vec<usize>,
         cost: &'a [f64],
     ) -> Result<Self, Status> {
@@ -221,7 +243,7 @@ impl<'a> Engine<'a> {
             cost,
             original_prices: None,
             opts,
-            iterations,
+            iterations: &mut work.iterations,
             factor,
             updates: 0,
             lu_threshold,
@@ -234,13 +256,17 @@ impl<'a> Engine<'a> {
             dual: vec![0.0; m],
             reduced: vec![0.0; n],
             weight: vec![1.0; m],
-            rho: IndexedVector::new(m),
-            alpha: IndexedVector::new(n),
-            d: IndexedVector::new(m),
-            cross: IndexedVector::new(m),
+            rho: work.rho.reset(m),
+            alpha: work.alpha.reset(n),
+            d: work.d.reset(m),
+            cross: work.cross.reset(m),
         };
         state.recompute(true)?;
-        state.reset_weights();
+        // Phase I starts with a singleton basis and forces a pivot even
+        // though the homogeneous point is initially primal feasible.
+        if state.needs_dse() || state.basis.iter().all(|&j| lp.a.column(j).len() == 1) {
+            state.reset_weights();
+        }
         Ok(state)
     }
 
@@ -258,13 +284,15 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn refactor(&mut self, dual_mode: bool) -> Result<(), Status> {
+    fn rebuild_basis(&mut self, dual_mode: bool) -> Result<(), Status> {
         self.factor = Self::factorize(self.lp, &self.basis, self.opts, self.lu_threshold)?;
         self.updates = 0;
-        self.recompute(dual_mode)?;
-        // Refresh all weights for small bases. For large bases preserve the
-        // recurrence across refactors and refresh each pivot row on use.
-        if dual_mode && self.basis.len() <= 128 {
+        self.recompute(dual_mode)
+    }
+
+    fn refactor(&mut self, dual_mode: bool) -> Result<(), Status> {
+        self.rebuild_basis(dual_mode)?;
+        if dual_mode && !self.cycle.bland {
             self.reset_weights();
         }
         Ok(())
@@ -279,7 +307,7 @@ impl<'a> Engine<'a> {
                 self.rho.set(i, self.cost[j]);
             }
         }
-        self.factor.btran(&mut self.rho);
+        self.factor.btran(self.rho);
         self.dual.copy_from_slice(&self.rho.values);
         self.d.clear();
         for (i, &v) in lp.b.iter().enumerate() {
@@ -310,7 +338,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.factor.ftran(&mut self.d);
+        self.factor.ftran(self.d);
         self.x.copy_from_slice(&self.d.values);
         if self.x.iter().chain(&self.dual).any(|v| !v.is_finite()) {
             return Err(Status::NumericalError);
@@ -319,22 +347,33 @@ impl<'a> Engine<'a> {
     }
 
     fn reset_weights(&mut self) {
-        if self.basis.iter().all(|&j| self.lp.a.column(j).len() == 1) {
-            for (i, &j) in self.basis.iter().enumerate() {
-                self.weight[i] = self.lp.a.column(j).next().unwrap().1.recip().powi(2);
+        // Reuse cross to count nonzeros per row of B. If B[r,:] = a e_iᵀ
+        // then row i of B⁻¹ is e_rᵀ / a, even for a permuted basis.
+        self.cross.clear();
+        for &j in &self.basis {
+            for (r, _) in self.lp.a.column(j) {
+                self.cross.add(r, 1.0);
             }
-        } else {
-            for i in 0..self.basis.len() {
-                self.rho.clear();
-                self.rho.set(i, 1.0);
-                self.factor.btran(&mut self.rho);
-                self.weight[i] = self
-                    .rho
-                    .indices
-                    .iter()
-                    .map(|&k| self.rho.values[k].powi(2))
-                    .sum();
+        }
+        for (i, &j) in self.basis.iter().enumerate() {
+            if let Some((_, a)) = self
+                .lp
+                .a
+                .column(j)
+                .find(|&(r, _)| self.cross.values[r] == 1.0)
+            {
+                self.weight[i] = a.recip().powi(2);
+                continue;
             }
+            self.rho.clear();
+            self.rho.set(i, 1.0);
+            self.factor.btran(self.rho);
+            self.weight[i] = self
+                .rho
+                .indices
+                .iter()
+                .map(|&k| self.rho.values[k].powi(2))
+                .sum();
         }
     }
 
@@ -342,7 +381,7 @@ impl<'a> Engine<'a> {
     fn price_row(&mut self, p: usize) {
         self.rho.clear();
         self.rho.set(p, 1.0);
-        self.factor.btran(&mut self.rho);
+        self.factor.btran(self.rho);
         self.alpha.clear();
         for &i in &self.rho.indices {
             let value = self.rho.values[i];
@@ -359,7 +398,7 @@ impl<'a> Engine<'a> {
         for (i, v) in self.lp.a.column(q) {
             self.d.set(i, v);
         }
-        self.factor.ftran(&mut self.d);
+        self.factor.ftran(self.d);
     }
 
     fn run(&mut self) -> Result<(), Status> {
@@ -369,9 +408,13 @@ impl<'a> Engine<'a> {
                 self.refactor(true)?;
             }
             let Some((p, side)) = self.choose_row() else {
-                // Verify a candidate solution without accumulated ETA error.
+                // Verify without ETA error. Only rebuild edge weights if
+                // the fresh solution actually needs more dual pricing.
                 if self.updates > 0 {
-                    self.refactor(true)?;
+                    self.rebuild_basis(true)?;
+                    if self.needs_dse() {
+                        self.reset_weights();
+                    }
                     continue;
                 }
                 return self.cleanup(PrimalPricing::Dantzig);
@@ -465,10 +508,10 @@ impl<'a> Engine<'a> {
                 self.cross.set(i, r);
                 norm += r * r;
             }
-            self.factor.ftran(&mut self.cross);
+            self.factor.ftran(self.cross);
         }
         self.factor
-            .update(p, &self.d)
+            .update(p, self.d)
             .map_err(|_| Status::NumericalError)?;
         let old = self.basis[p];
         let target = if side == Position::Lower {

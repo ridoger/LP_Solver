@@ -8,7 +8,7 @@ mod simplex;
 
 pub use data::{CscMatrix, LpModel};
 pub use residuals::Residuals;
-use simplex::Start;
+use simplex::{Start, Workspace};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -68,30 +68,30 @@ pub fn solve_with_options(model: &LpModel, options: &Options) -> Result<Solution
             return Err("solver tolerances must be positive and finite".into());
         }
     }
-    let mut iterations = 0;
-    let mut outcome = checked_solve(model, options, &mut iterations, Start::Dual);
-    if matches!(outcome, Err(Status::NumericalError)) && iterations < options.max_iterations {
+    let mut work = Workspace::new();
+    let mut outcome = checked_solve(model, options, &mut work, Start::Dual);
+    if matches!(outcome, Err(Status::NumericalError)) && work.iterations < options.max_iterations {
         if options.verbose {
             eprintln!("Numerical failure, restarting with a zero-cost feasibility problem");
         }
-        outcome = checked_solve(model, options, &mut iterations, Start::Feasibility);
+        outcome = checked_solve(model, options, &mut work, Start::Feasibility);
     }
-    Ok(outcome.unwrap_or_else(|status| Solution::stopped(status, iterations)))
+    Ok(outcome.unwrap_or_else(|status| Solution::stopped(status, work.iterations)))
 }
 
 fn checked_solve(
     model: &LpModel,
     options: &Options,
-    iterations: &mut usize,
+    work: &mut Workspace,
     start: Start,
 ) -> Result<Solution, Status> {
-    let (primal, dual) = match optimize(model, options, iterations, start) {
+    let (primal, dual) = match optimize(model, options, work, start) {
         // An improving ray needs a feasible point. Recheck the latter in
         // the original model before reporting an unbounded objective.
         Err(Status::Unbounded) => {
             let mut feasibility = model.clone();
             feasibility.c.fill(0.0);
-            let (x, y) = optimize(&feasibility, options, iterations, Start::Dual)?;
+            let (x, y) = optimize(&feasibility, options, work, Start::Dual)?;
             if x.iter().chain(&y).any(|v| !v.is_finite())
                 || !Residuals::compute(&feasibility, &x, &y).acceptable(options)
             {
@@ -125,7 +125,7 @@ fn checked_solve(
         dual,
         objective,
         reduced_costs,
-        iterations: *iterations,
+        iterations: work.iterations,
     })
 }
 
@@ -134,15 +134,15 @@ type Vectors = (Vec<f64>, Vec<f64>);
 fn optimize(
     model: &LpModel,
     options: &Options,
-    iterations: &mut usize,
+    work: &mut Workspace,
     start: Start,
 ) -> Result<Vectors, Status> {
     if options.presolve {
         let reduced = presolve::presolve(model, options.primal_tolerance)?;
-        let (primal, dual) = simplex::solve(&reduced.model, options, iterations, start)?;
+        let (primal, dual) = simplex::solve(&reduced.model, options, work, start)?;
         Ok(reduced.postsolve(model, &primal, &dual))
     } else {
-        simplex::solve(model, options, iterations, start)
+        simplex::solve(model, options, work, start)
     }
 }
 

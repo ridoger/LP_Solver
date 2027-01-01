@@ -57,7 +57,7 @@ impl Engine<'_> {
                 self.cross.set(k, r);
             }
         }
-        self.factor.btran(&mut self.cross);
+        self.factor.btran(self.cross);
         let y = self
             .rho
             .values
@@ -120,7 +120,7 @@ impl Engine<'_> {
                 self.cross.set(i, r);
             }
         }
-        self.factor.ftran(&mut self.cross);
+        self.factor.ftran(self.cross);
         for (k, &j) in self.basis.iter().enumerate() {
             let value = ray[j] - self.cross.values[k];
             if !value.is_finite() {
@@ -145,7 +145,7 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::simplex::{solve, Start};
+    use crate::simplex::{solve, Start, Workspace};
     use crate::{CscMatrix, LpModel, Options, Status};
 
     fn model(rows: [[f64; 4]; 2], b: [f64; 2], c: [f64; 4]) -> LpModel {
@@ -182,7 +182,7 @@ mod tests {
             scaling: false,
             ..Default::default()
         };
-        let result = solve(&lp, &options, &mut 0, Start::Feasibility);
+        let result = solve(&lp, &options, &mut Workspace::new(), Start::Feasibility);
         assert_eq!(result.unwrap_err(), Status::Unbounded);
     }
 
@@ -198,7 +198,7 @@ mod tests {
             scaling: false,
             ..Default::default()
         };
-        let (x, _) = solve(&lp, &options, &mut 0, Start::Dual).unwrap();
+        let (x, _) = solve(&lp, &options, &mut Workspace::new(), Start::Dual).unwrap();
         assert!((x[0] * eps - 1.).abs() < 1e-12);
     }
 

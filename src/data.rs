@@ -208,6 +208,15 @@ impl IndexedVector {
         }
     }
 
+    /// Prepare a new phase, retaining capacity if its dimension shrinks.
+    pub(crate) fn reset(&mut self, n: usize) -> &mut Self {
+        self.clear();
+        self.values.resize(n, 0.0);
+        self.active.resize(n, false);
+        self.indices.reserve(n);
+        self
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         for &i in &self.indices {

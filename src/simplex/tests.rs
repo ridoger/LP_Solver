@@ -1,3 +1,4 @@
+use super::{Engine, Problem, Start, Workspace};
 use crate::{solve_with_options, CscMatrix, LpModel, Options, Status};
 
 fn run(rows: &[&[f64]], b: &[f64], c: &[f64], status: Status, opt: f64) {
@@ -44,6 +45,109 @@ fn manual_phase_one() {
         Status::Optimal,
         -5.5,
     );
+}
+
+#[test]
+fn dse_refactor_corrects_drift_on_large_feasible_bases() {
+    let m = 129;
+    let opts = Options::default();
+    let mut work = Workspace::new();
+    for (diagonal, weight) in [(1., 1.), (2., 0.25)] {
+        let lp = Problem {
+            a: CscMatrix::from_triplets(m, m, (0..m).map(|i| (i, i, diagonal))).unwrap(),
+            b: vec![1.; m],
+            c: vec![0.; m],
+            upper: vec![f64::INFINITY; m],
+        };
+        let mut s = Engine::new(&lp, &opts, &mut work, (0..m).collect(), &lp.c).unwrap();
+        assert!(s.choose_row().is_none());
+        assert_eq!(s.weight, vec![weight; m]);
+        s.weight[m - 1] = 1.0001;
+        s.refactor(true).unwrap();
+        assert_eq!(s.weight, vec![weight; m]);
+    }
+}
+
+#[test]
+fn dse_refactor_matches_the_recurrence_on_a_permuted_basis() {
+    let m = 129;
+    let entries = (0..m).map(|i| (i, i, 2.)).chain([(0, m, -2.), (1, m, -4.)]);
+    let mut lp = Problem {
+        a: CscMatrix::from_triplets(m, m + 1, entries).unwrap(),
+        b: vec![0.; m],
+        c: vec![0.; m + 1],
+        upper: vec![f64::INFINITY; m + 1],
+    };
+    lp.b[1] = -4.;
+    lp.b[m - 1] = -1.;
+    let mut basis: Vec<_> = (0..m).collect();
+    basis.swap(0, 1);
+    let opts = Options::default();
+    let mut work = Workspace::new();
+    let mut s = Engine::new(&lp, &opts, &mut work, basis, &lp.c).unwrap();
+    let (p, side) = s.choose_row().unwrap();
+    assert_eq!(p, 0);
+    s.price_row(p);
+    s.pivot(p, m, side, true).unwrap();
+    // The leading inverse block is [[0, -1/4], [1/2, -1/4]].
+    let mut expected = vec![0.25; m];
+    expected[..2].copy_from_slice(&[1. / 16., 5. / 16.]);
+    assert_eq!(s.weight, expected);
+    s.weight.fill(1.0001);
+    s.refactor(true).unwrap();
+    assert_eq!(s.weight, expected);
+}
+
+#[test]
+fn workspace_reuses_sparse_buffers_across_phases_restarts_and_feasibility_checks() {
+    fn storage(work: &Workspace) -> [(*const f64, *const usize); 4] {
+        [&work.rho, &work.alpha, &work.d, &work.cross]
+            .map(|v| (v.values.as_ptr(), v.indices.as_ptr()))
+    }
+    let a = CscMatrix::from_triplets(
+        2,
+        4,
+        [
+            (0, 0, -1.),
+            (0, 1, 1.),
+            (0, 2, 1.),
+            (1, 0, 1.),
+            (1, 1, 1.),
+            (1, 3, 1.),
+        ],
+    )
+    .unwrap();
+    let mut lp = LpModel::new(a, vec![-1., 4.], vec![-1., -2., 0., 0.]).unwrap();
+    let mut opts = Options {
+        presolve: false,
+        max_iterations: 0,
+        ..Default::default()
+    };
+    let mut work = Workspace::new();
+    // Stop at the forcing pivot, before the extra row and column disappear.
+    let err = crate::checked_solve(&lp, &opts, &mut work, Start::Dual).unwrap_err();
+    assert_eq!(err, Status::IterationLimit);
+    assert_eq!((work.rho.values.len(), work.alpha.values.len()), (3, 5));
+    let buffers = storage(&work);
+    for v in [&mut work.rho, &mut work.alpha, &mut work.d, &mut work.cross] {
+        for i in 0..v.values.len() {
+            v.set(i, 17.);
+        }
+    }
+    opts.max_iterations = 100;
+    for start in [Start::Dual, Start::Feasibility] {
+        let sol = crate::checked_solve(&lp, &opts, &mut work, start).unwrap();
+        assert_eq!(sol.objective, -5.5);
+        assert_eq!((work.rho.values.len(), work.alpha.values.len()), (2, 4));
+        assert_eq!(storage(&work), buffers);
+    }
+    // Reverse the sign of x in the second row. The ray in x now
+    // triggers a fresh zero-cost feasibility check on the original LP.
+    lp.a.elements[1] = -1.;
+    let err = crate::checked_solve(&lp, &opts, &mut work, Start::Dual).unwrap_err();
+    assert_eq!(err, Status::Unbounded);
+    assert_eq!((work.rho.values.len(), work.alpha.values.len()), (2, 4));
+    assert_eq!(storage(&work), buffers);
 }
 
 #[test]
@@ -101,7 +205,8 @@ fn scaled_cleanup_honors_blocking_rows_and_bounds() {
     for bound in [1., 5_000_000.] {
         let lp = scaled_edge(1., Some(bound));
         for start in [super::Start::Dual, super::Start::Feasibility] {
-            let sol = crate::checked_solve(&lp, &Options::default(), &mut 0, start).unwrap();
+            let sol = crate::checked_solve(&lp, &Options::default(), &mut Workspace::new(), start)
+                .unwrap();
             assert!((sol.primal[2] - 1.).abs() < 1e-12, "{sol:?}");
             assert!((sol.objective + 10.000002).abs() < 1e-12, "{sol:?}");
         }
@@ -113,7 +218,8 @@ fn scaled_cleanup_distinguishes_weak_descent_from_flat_edges() {
     for start in [super::Start::Dual, super::Start::Feasibility] {
         for delta in [-0.001, 0., 0.001] {
             let lp = scaled_edge(delta, None);
-            let result = crate::checked_solve(&lp, &Options::default(), &mut 0, start);
+            let result =
+                crate::checked_solve(&lp, &Options::default(), &mut Workspace::new(), start);
             if delta > 0. {
                 // Even below the user tolerance a certified ray is decisive.
                 assert_eq!(result.unwrap_err(), Status::Unbounded);
@@ -146,10 +252,11 @@ fn scaled_cleanup_respects_the_remaining_pivot_budget() {
     };
     for bound in [None, Some(1.)] {
         let lp = scaled_edge(1., bound);
-        let mut iterations = 7;
-        let result = crate::checked_solve(&lp, &opts, &mut iterations, super::Start::Feasibility);
+        let mut work = Workspace::new();
+        work.iterations = 7;
+        let result = crate::checked_solve(&lp, &opts, &mut work, super::Start::Feasibility);
         assert_eq!(result.unwrap_err(), Status::IterationLimit);
-        assert_eq!(iterations, opts.max_iterations);
+        assert_eq!(work.iterations, opts.max_iterations);
     }
 }
 
@@ -293,17 +400,17 @@ fn feasibility_restart_prices_the_true_objective_and_shares_the_pivot_budget() {
         max_iterations: 32,
         ..Default::default()
     };
-    let mut iterations = 7;
-    let sol =
-        crate::checked_solve(&model, &opts, &mut iterations, super::Start::Feasibility).unwrap();
+    let mut work = Workspace::new();
+    work.iterations = 7;
+    let sol = crate::checked_solve(&model, &opts, &mut work, super::Start::Feasibility).unwrap();
     assert_eq!(sol.status, Status::Optimal);
     assert!((sol.objective + 1.).abs() < 1e-10);
-    assert!(iterations > 7 && iterations <= opts.max_iterations);
-    opts.max_iterations = iterations;
-    let status = crate::checked_solve(&model, &opts, &mut iterations, super::Start::Feasibility)
-        .unwrap_err();
+    assert!(work.iterations > 7 && work.iterations <= opts.max_iterations);
+    opts.max_iterations = work.iterations;
+    let status =
+        crate::checked_solve(&model, &opts, &mut work, super::Start::Feasibility).unwrap_err();
     assert_eq!(status, Status::IterationLimit);
-    assert_eq!(iterations, opts.max_iterations);
+    assert_eq!(work.iterations, opts.max_iterations);
 }
 
 #[test]
@@ -321,7 +428,9 @@ fn feasibility_restart_respects_the_size_of_a_bound_flip() {
     };
     for (upper, dual) in [(1., [0., -1.]), (1e8, [-1., 0.])] {
         let lp = LpModel::new(a.clone(), vec![1., upper], vec![-1., 0., 0.]).unwrap();
-        let sol = crate::checked_solve(&lp, &opts, &mut 0, super::Start::Feasibility).unwrap();
+        let sol =
+            crate::checked_solve(&lp, &opts, &mut Workspace::new(), super::Start::Feasibility)
+                .unwrap();
         assert_eq!(sol.objective, -1.);
         assert_eq!(sol.dual, dual);
     }

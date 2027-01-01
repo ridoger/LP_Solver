@@ -31,7 +31,7 @@ pub(super) struct CycleGuard {
     differences: usize,
     steps: usize,
     window: usize,
-    bland: bool,
+    pub(super) bland: bool,
 }
 
 impl CycleGuard {
@@ -83,31 +83,38 @@ impl CycleGuard {
 }
 
 impl Engine<'_> {
+    fn violated_rows(&self) -> impl Iterator<Item = (usize, f64, Position)> + '_ {
+        self.x.iter().enumerate().filter_map(|(i, &x)| {
+            let (violation, side) = if x < 0.0 {
+                (-x, Position::Lower)
+            } else {
+                (x - self.lp.upper[self.basis[i]], Position::Upper)
+            };
+            (violation > self.opts.primal_tolerance).then_some((i, violation, side))
+        })
+    }
+
+    pub(super) fn needs_dse(&self) -> bool {
+        !self.cycle.bland && self.violated_rows().next().is_some()
+    }
+
     /// CHUZR with dual steepest edge pricing.
     pub(super) fn choose_row(&self) -> Option<(usize, Position)> {
         let mut best = None;
         let mut score = -1.0;
         let mut smallest = usize::MAX;
-        for (i, &x) in self.x.iter().enumerate() {
-            let u = self.lp.upper[self.basis[i]];
-            let (violation, side) = if x < 0.0 {
-                (-x, Position::Lower)
-            } else {
-                (x - u, Position::Upper)
-            };
-            if violation > self.opts.primal_tolerance {
-                if self.cycle.bland {
-                    if self.basis[i] < smallest {
-                        smallest = self.basis[i];
-                        best = Some((i, side));
-                    }
-                    continue;
-                }
-                let ratio = violation * violation / self.weight[i];
-                if ratio > score || best.is_none() {
-                    score = ratio;
+        for (i, violation, side) in self.violated_rows() {
+            if self.cycle.bland {
+                if self.basis[i] < smallest {
+                    smallest = self.basis[i];
                     best = Some((i, side));
                 }
+                continue;
+            }
+            let ratio = violation * violation / self.weight[i];
+            if ratio > score || best.is_none() {
+                score = ratio;
+                best = Some((i, side));
             }
         }
         best

@@ -1,5 +1,5 @@
 use super::{Engine, Position};
-use crate::simplex::{Mapping, Problem};
+use crate::simplex::{Mapping, Problem, Workspace};
 use crate::{CscMatrix, Options};
 
 fn check_dual_feasibility(s: &Engine<'_>) {
@@ -18,8 +18,8 @@ fn second_pivot_respects_the_remaining_dual_tolerance() {
     let opts = Options::default();
     let eps = opts.dual_tolerance;
     let (w, _, basis) = Mapping::prepare(&lp.model, opts.scaling).unwrap();
-    let mut iterations = 0;
-    let mut s = Engine::new(&w, &opts, &mut iterations, basis, &w.c).unwrap();
+    let mut work = Workspace::new();
+    let mut s = Engine::new(&w, &opts, &mut work, basis, &w.c).unwrap();
     for (row, entering) in [(0, 1), (1, 0)] {
         let (p, side) = s.choose_row().unwrap();
         assert_eq!(p, row);
@@ -66,8 +66,8 @@ fn upper_bounds_reverse_both_price_signs() {
     let eps = opts.dual_tolerance;
     let mut lp = row(&[1., -0.75, 1.], &[0., 0.5 * eps, eps]);
     lp.upper[..2].copy_from_slice(&[1., 4.]);
-    let mut iterations = 0;
-    let mut s = Engine::new(&lp, &opts, &mut iterations, vec![0], &lp.c).unwrap();
+    let mut work = Workspace::new();
+    let mut s = Engine::new(&lp, &opts, &mut work, vec![0], &lp.c).unwrap();
     // A previous pivot consumed half the allowance at column 1's upper bound.
     s.cycle.change(&mut s.position, 1, Position::Upper);
     s.recompute(true).unwrap();
@@ -88,8 +88,8 @@ fn weak_blocker_limits_strong_pivots_before_the_zero_threshold_retry() {
     let limit = opts.dual_tolerance / weak;
     for (cost, expected) in [(limit, Some(2)), (2.0 * limit, None)] {
         let lp = row(&[1., -weak, -1.], &[0., 0., cost]);
-        let mut iterations = 0;
-        let mut s = Engine::new(&lp, &opts, &mut iterations, vec![0], &lp.c).unwrap();
+        let mut work = Workspace::new();
+        let mut s = Engine::new(&lp, &opts, &mut work, vec![0], &lp.c).unwrap();
         s.price_row(0);
         assert_eq!(s.choose_column(Position::Lower, s.pivot_tol), expected);
         if expected.is_none() {
@@ -108,8 +108,8 @@ fn negative_steps_respect_leaving_and_opposite_columns() {
     // Column 1's step would violate the leaving column or column 3.
     for (cost, opposite) in [(-0.55 * eps, 0.), (-0.4 * eps, 2.)] {
         let lp = row(&[1., -0.5, -0.25, opposite], &[0., cost, 0.2 * eps, 0.]);
-        let mut iterations = 0;
-        let mut s = Engine::new(&lp, &opts, &mut iterations, vec![0], &lp.c).unwrap();
+        let mut work = Workspace::new();
+        let mut s = Engine::new(&lp, &opts, &mut work, vec![0], &lp.c).unwrap();
         s.price_row(0);
         for bland in [false, true] {
             s.cycle.bland = bland;

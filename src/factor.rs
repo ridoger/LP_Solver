@@ -215,7 +215,9 @@ impl LpFactor {
     ) -> Result<Self, String> {
         let n = basis.len();
         let mut lu = Lu::<f64>::new(LuOptions {
-            // Dynamic Markowitz search with column-relative singularity tests.
+            // Remove the four-line search cap. Markowitz can still stop
+            // when its lower bound rules out any smaller eligible count.
+            search_limit: usize::MAX,
             rel_pivot_tol: threshold,
             abs_pivot_tol: 1e-14,
             tol_scale: TolScale::Column,

@@ -82,6 +82,66 @@ fn dfs_resumes_after_shared_descendants_and_cancellation() {
     assert!(work.stack.is_empty() && !work.visited.contains(&true));
 }
 
+fn markowitz_example(x: f64) -> CscMatrix {
+    // No singletons. The unique lowest-count entry can be made ineligible
+    // without changing the sparsity pattern.
+    let rows = [
+        [x, 0., 1., 0., 0., 0., 0.],
+        [1., 3., 1., 0., 1., 0., 1.],
+        [0., 1., 3., 0., 0., 0., 0.],
+        [0., 0., 1., 3., 1., 1., 0.],
+        [0., 1., 0., 0., 3., 0., 0.],
+        [0., 1., 0., 0., 1., 3., 0.],
+        [1., 1., 0., 1., 0., 1., 3.],
+    ];
+    let entries = rows
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, row)| row.into_iter().enumerate().map(move |(j, v)| (i, j, v)));
+    CscMatrix::from_triplets(7, 7, entries).unwrap()
+}
+
+/// Compare the first pivot with every eligible entry in the original basis.
+fn check_first_markowitz(a: &CscMatrix, factor: &LpFactor, threshold: f64) -> usize {
+    let rows = a.transpose();
+    let count = |i, j| (rows.column(i).len() - 1) * (a.column(j).len() - 1);
+    let pivot = (factor.rows.fwd[0] as usize, factor.columns.fwd[0] as usize);
+    let mut selected = None;
+    let mut minimum = usize::MAX;
+    for j in 0..a.ncols {
+        let max_abs = a.column(j).map(|(_, v)| v.abs()).fold(0.0, f64::max);
+        for (i, value) in a.column(j) {
+            if value.abs() >= threshold * max_abs {
+                minimum = minimum.min(count(i, j));
+                if pivot == (i, j) {
+                    selected = Some(count(i, j));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        selected.expect("first pivot must pass the threshold"),
+        minimum
+    );
+    minimum
+}
+
+#[test]
+fn markowitz_finds_the_minimum_beyond_four_lines() {
+    let a = markowitz_example(3.0);
+    let factor = LpFactor::new(&a, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(check_first_markowitz(&a, &factor, 0.1), 2);
+}
+
+#[test]
+fn markowitz_filters_by_column_threshold_before_minimizing() {
+    let a = markowitz_example(-0.1);
+    for (threshold, expected) in [(0.1, 2), (0.5, 3)] {
+        let factor = LpFactor::with_pivot_threshold(&a, &[0, 1, 2, 3, 4, 5, 6], threshold).unwrap();
+        assert_eq!(check_first_markowitz(&a, &factor, threshold), expected);
+    }
+}
+
 #[test]
 fn random_sparse_and_dense_bases() {
     let mut seed = 619_u64;

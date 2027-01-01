@@ -971,9 +971,9 @@ At the end of a Dual Simplex iteration, before advancing to the next, update the
     \item \textbf{Update the Pivot Row:} 
           \[ \hat{w}_p = \frac{1}{d_p^2} w_p \]
     \item \textbf{Update the Remaining Rows:} Loop over the non-zero elements of the FTRAN vector $d$ (using our \texttt{IndexedVector}). For each $i \neq p$ where $d_i \neq 0$:
-          \[ \hat{w}_i = \max\left(1.0, \; w_i - 2 \frac{d_i}{d_p} v_i + \left(\frac{d_i}{d_p}\right)^2 w_p \right) \]
+          \[ \hat{w}_i = \max\left(\epsilon_w, \; w_i - 2 \frac{d_i}{d_p} v_i + \left(\frac{d_i}{d_p}\right)^2 w_p \right) \]
 \end{enumerate}
-\emph{Note: The $\max(1.0, \dots)$ guard is used in production software because floating-point round-off errors can occasionally cause a weight to drop below its theoretical minimum of $1.0$ ($w_i \ge 1$ because the identity matrix is embedded within the basis update).}
+\emph{The numerical floor $\epsilon_w > 0$ guards against round-off in the recurrence. The Rust solver uses $\epsilon_w = 10^{-12}$. Exact weights can be less than $1$. For example, $B = 2I$ gives $B^{-1} = I/2$ and $w_i = 1/4$ for every row.}
 \end{algostep}
 
 \begin{note}[Numerical Implementation: Dynamic Weight Maintenance]
@@ -1056,7 +1056,7 @@ Because we are in standard form, if $x_k < 0$, the solver terminates and declare
 If $x_k \ge 0$, the solver executes a permanent substitution:
 \begin{enumerate}[label=\textbf{\arabic*.}, leftmargin=*, itemsep=2pt]
     \item Subtract $(a_{mk} \cdot x_k)$ from the right-hand side $b_m$ for all other rows $m \neq i$.
-    \item Subtract $(c_k \cdot x_k)$ from the objective offset.
+    \item For the objective $c^T x + \text{offset}$, add $c_k x_k$ to the offset.
     \item Delete row $i$ and column $k$ entirely from the matrix.
 \end{enumerate}
 \end{definition}
@@ -1118,7 +1118,8 @@ Because variables deleted early in Presolve often depend on variables deleted la
 Inspired by \texttt{HighsLp} and \texttt{HighsSparseMatrix}, this module manages the static problem data and memory pools. It strictly separates the immutable problem definition from the active solver state.
 
 \begin{itemize}[itemsep=4pt, leftmargin=*]
-    \item \textbf{\texttt{CscMatrix} Struct:} Implements the Compressed Sparse Column format using three tightly packed \texttt{std::vector} arrays: \texttt{elements} (\texttt{double}), \texttt{row\_indices} (\texttt{int}), and \texttt{col\_starts} (\texttt{int}).
+    \item \textbf{\texttt{CscMatrix} Struct:} Implements the Compressed Sparse Column format using three tightly packed \texttt{std::vector} arrays: \texttt{elements} (\texttt{double}), \texttt{row\_indices} (\texttt{int}),\newline
+          and \texttt{col\_starts} (\texttt{int}).
     \item \textbf{\texttt{LpModel} Class:} The immutable container for the problem. It holds the constraint matrix $A$, the right-hand side vector $b$, objective coefficients $c$, and the integer dimensions $m$ and $n$.
     \item \textbf{\texttt{IndexedVector} Pool:} The primary sparse accumulator for $O(nnz)$ operations. 
     \begin{note}[Memory Strategy]
@@ -1134,7 +1135,8 @@ Inspired by \texttt{HFactor}, this module is a completely isolated linear algebr
 
 \begin{itemize}[itemsep=4pt, leftmargin=*]
     \item \textbf{Third-Party LU Interface:} Accepts an array of basic column indices, constructs the basis $B$, and delegates to an external library (e.g., SuiteSparse/UMFPACK) for Markowitz threshold pivoting and factorization. It extracts the resulting $L$ and $U$ factors back into internal \texttt{CscMatrix} formats.
-    \item \textbf{ETA-File Manager (Product Form of the Inverse):} Stores an expanding \texttt{std::vector<EtaMatrix>}. It tracks the density of the ETA-file and numerical round-off errors. When the threshold is reached, it clears the file and commands the LU Interface to compute a fresh factorization.
+    \item \textbf{ETA-File Manager (Product Form of the Inverse):} Stores an expanding\newline
+          \texttt{std::vector<EtaMatrix>}. It tracks the density of the ETA-file and numerical round-off errors. When the threshold is reached, it clears the file and commands the LU Interface to compute a fresh factorization.
     \item \textbf{Hypersparse Solvers:} Implements the Gilbert-Peierls algorithm. Uses a private Depth-First Search (DFS) routine to compute the topological sort on the $L$ and $U$ DAGs, executing numerical substitutions strictly over the reachable indices.
 \end{itemize}
 
@@ -1176,50 +1178,60 @@ The following diagram illustrates the data flow, dependency boundaries, and exec
 \vspace{1.5em}
 \begin{center}
 \begin{tikzpicture}[
-    node distance=1.5cm and 2cm,
-    module/.style={draw=PrimaryBlue, fill=PrimaryBlue!8, thick, rounded corners=4pt, align=center, minimum width=4cm, minimum height=1.3cm, font=\small\sffamily},
-    data/.style={draw=AccentTeal, fill=AccentTeal!8, thick, rounded corners=4pt, align=center, minimum width=4cm, minimum height=1.3cm, font=\small\sffamily},
-    external/.style={draw=WarnRed, fill=WarnRed!8, thick, dashed, rounded corners=4pt, align=center, minimum width=4cm, minimum height=1.3cm, font=\small\sffamily},
+    x=1pt, y=1pt,
+    module/.style={draw=PrimaryBlue, fill=PrimaryBlue!8, thick, rounded corners=4pt,
+        align=center, minimum height=43pt, font=\small\sffamily},
+    left module/.style={module, minimum width=160pt},
+    right module/.style={module, minimum width=130pt},
     arrow/.style={->, >=stealth, thick, PrimaryBlue},
-    lbl/.style={font=\scriptsize\sffamily, fill=white, inner sep=2pt, text=PrimaryBlue}
+    lbl/.style={font=\scriptsize\sffamily, text height=1.6ex, text depth=0.4ex,
+        inner sep=2pt, text=PrimaryBlue}
 ]
+    % Keep the two module columns aligned and reserve the middle for messages.
+    \node[left module, minimum height=32pt] (client) at (0,0)
+        {Client Application \\ \scriptsize (Input Model)};
+    \node[left module] (presolve) at (0,-55)
+        {\textbf{Module 4: Presolver} \\ \scriptsize Algebraic Reductions \\ \scriptsize LIFO Stack};
+    \node[right module, draw=AccentTeal, fill=AccentTeal!8] (datamodel) at (261,-55)
+        {\textbf{Module 1: LpData} \\ \scriptsize Immutable \texttt{LpModel} \\ \scriptsize \texttt{IndexedVector} Pool};
+    \node[left module] (simplex) at (0,-154)
+        {\textbf{Module 3: DualSimplexEngine} \\ \scriptsize \texttt{SimplexState} \\ \scriptsize DSE \& Harris Pricing};
+    \node[right module] (factor) at (261,-154)
+        {\textbf{Module 2: LpFactor} \\ \scriptsize ETA-File Manager \\ \scriptsize Hypersparse Solvers};
+    \node[right module, minimum height=32pt, draw=WarnRed, fill=WarnRed!8, dashed] (ext) at (261,-221)
+        {Third-Party Lib \\ \scriptsize (SuperLU / SuiteSparse)};
 
-    % Nodes
-    \node[module] (client) {Client Application \\ \scriptsize (Input Model)};
-    
-    \node[module, below=1cm of client] (presolve) {\textbf{Module 4: Presolver} \\ \scriptsize Algebraic Reductions \\ \scriptsize LIFO Stack};
-    
-    \node[data, right=2cm of presolve] (datamodel) {\textbf{Module 1: LpData} \\ \scriptsize Immutable \texttt{LpModel} \\ \scriptsize \texttt{IndexedVector} Pool};
-    
-    \node[module, below=1.5cm of presolve] (simplex) {\textbf{Module 3: DualSimplexEngine} \\ \scriptsize \texttt{SimplexState} \\ \scriptsize DSE \& Harris Pricing};
-    
-    \node[module, right=2cm of simplex] (factor) {\textbf{Module 2: LpFactor} \\ \scriptsize ETA-File Manager \\ \scriptsize Hypersparse Solvers};
-    
-    \node[external, below=1cm of factor] (ext) {Third-Party Lib \\ \scriptsize (SuperLU / SuiteSparse)};
-
-    % Background Box for Core Loop
     \begin{scope}[on background layer]
-        \node[draw=ExampleOrange, fill=ExampleOrange!5, thick, rounded corners=6pt, fit=(simplex)(factor), inner sep=15pt] (corebox) {};
-        \node[anchor=south east, font=\footnotesize\sffamily\color{ExampleOrange}, inner sep=4pt] at (corebox.north east) {Core Optimization Execution};
+        \node[draw=ExampleOrange, fill=ExampleOrange!5, thick, rounded corners=6pt,
+            fit=(simplex)(factor), inner xsep=7pt, inner ysep=9pt] (corebox) {};
     \end{scope}
+    \node[font=\footnotesize\sffamily, text=ExampleOrange, fill=white, inner xsep=5pt]
+        at (corebox.south) {Core Optimization Execution};
 
-    % Edges
+    % Presolve and postsolve
     \draw[arrow] (client) -- (presolve);
-    \draw[arrow] (presolve) -- node[lbl] {Reduced Model} (simplex);
-    \draw[arrow, transform canvas={xshift=-10pt}] (simplex) -- node[lbl, left] {Optimal Core Sol} (presolve);
-    
-    \draw[arrow, <->] (presolve) -- node[lbl] {Mutates Data} (datamodel);
-    \draw[arrow, <->] (simplex) -- node[lbl, pos=0.3, sloped] {Reads/Updates State} (datamodel);
-    \draw[arrow, ->] (factor) -- node[lbl, right] {Reads $B$} (datamodel);
-    
-    % Core Loop Interaction
-    \draw[arrow, transform canvas={yshift=8pt}] (simplex) -- node[lbl] {Requests \texttt{ftran()}/\texttt{btran()}} (factor);
-    \draw[arrow, transform canvas={yshift=-8pt}] (factor) -- node[lbl] {Returns $d$ / $\pi$} (simplex);
-    
-    % External Lib
-    \draw[arrow, transform canvas={xshift=-10pt}] (factor) -- node[lbl, left] {Refactorize $B$} (ext);
-    \draw[arrow, transform canvas={xshift=10pt}] (ext) -- node[lbl, right] {Returns $L, U$} (factor);
+    \draw[arrow] ([xshift=6pt]presolve.south) -- node[lbl, right] {Reduced Model}
+        ([xshift=6pt]simplex.north);
+    \draw[arrow] ([xshift=-6pt]simplex.north) -- node[lbl, left] {Optimal Core Sol}
+        ([xshift=-6pt]presolve.south);
 
+    % Shared data
+    \draw[arrow, <->] (presolve.east) -- node[lbl, above] {Mutates Data} (datamodel.west);
+    \draw[arrow, <->] ([xshift=-12pt]simplex.north east) --
+        node[lbl, above, sloped] {Reads/Updates State} ([xshift=12pt]datamodel.south west);
+    \draw[arrow] (factor.north) -- node[lbl, right] {Reads $B$} (datamodel.south);
+
+    % Core loop
+    \draw[arrow] ([yshift=5pt]simplex.east) -- node[lbl, above] {Requests \texttt{ftran()}/\texttt{btran()}}
+        ([yshift=5pt]factor.west);
+    \draw[arrow] ([yshift=-5pt]factor.west) -- node[lbl, below] {Returns $d$ / $\pi$}
+        ([yshift=-5pt]simplex.east);
+
+    % External library
+    \draw[arrow] ([xshift=-6pt]factor.south) -- node[lbl, left, pos=0.68] {Refactorize $B$}
+        ([xshift=-6pt]ext.north);
+    \draw[arrow] ([xshift=6pt]ext.north) -- node[lbl, right, pos=0.32] {Returns $L, U$}
+        ([xshift=6pt]factor.south);
 \end{tikzpicture}
 \end{center}
 \end{document}
